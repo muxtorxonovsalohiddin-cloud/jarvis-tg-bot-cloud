@@ -398,6 +398,13 @@ def img_today():
 def image_quota_ok(st, uid):
     if uid == ADMIN_ID:
         return True, ""
+    unlimited = CFG.get("image_unlimited_ids") or []
+    try:
+        unlimited = {int(x) for x in unlimited}
+    except Exception:
+        unlimited = set()
+    if int(uid) in unlimited:
+        return True, ""
     per = int(CFG.get("image_daily_per_user", 5) or 0)
     total_cap = int(CFG.get("image_daily_total", 0) or 0)
     u = st.get("img_usage") or {}
