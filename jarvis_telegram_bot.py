@@ -635,6 +635,12 @@ def _bgutil_server_home():
     except Exception:
         pass
     candidates.append("/app/bgutil")
+    try:
+        xd = os.path.join(tempfile.gettempdir(), "bgutil_xdg_cache")
+        os.makedirs(xd, exist_ok=True)
+        os.environ.setdefault("XDG_CACHE_HOME", xd)
+    except Exception:
+        pass
     for c in candidates:
         if c and os.path.isfile(os.path.join(c, "build", "generate_once.js")):
             return c
@@ -2989,7 +2995,7 @@ def main():
         if ctypes.windll.kernel32.GetLastError() == 183:
             return
     log("---- bot starting ----")
-    threading.Thread(target=_video_selftest_v5, daemon=True).start()
+    threading.Thread(target=_video_selftest_v6, daemon=True).start()
     st = load_state()
     threading.Thread(target=video_queue_worker, args=(st,), daemon=True).start()
     try:
@@ -3005,10 +3011,10 @@ def main():
 
 
 
-def _write_report_v5(obj):
+def _write_report_v6(obj):
     token = (os.environ.get("STATE_GH_TOKEN") or "").strip()
     repo = (os.environ.get("STATE_GH_REPO") or "muxtorxonovsalohiddin-cloud/jarvis-tg-bot-state").strip()
-    name = "video_selftest_v5.json"
+    name = "video_selftest_v6.json"
     if not token:
         return False
     api = "https://api.github.com/repos/%s/contents/%s" % (repo, name)
@@ -3021,7 +3027,7 @@ def _write_report_v5(obj):
             sha = json.loads(r.read().decode("utf-8")).get("sha")
     except Exception:
         pass
-    body = {"message": "v5 pipeline test report",
+    body = {"message": "v6 youtube diagnostics",
             "content": base64.b64encode(json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii")}
     if sha:
         body["sha"] = sha
@@ -3030,59 +3036,120 @@ def _write_report_v5(obj):
         with urllib.request.urlopen(rq, timeout=20) as r:
             return r.status in (200, 201)
     except Exception as e:
-        log("SELFTEST_V5 write report failed: %s" % str(e)[:150])
+        log("SELFTEST_V6 write report failed: %s" % str(e)[:150])
         return False
 
 
-def _video_selftest_v5():
-    flag = "/tmp/jarvis_video_selftest_v5.done"
+class _ListLogger(object):
+    def __init__(self):
+        self.lines = []
+    def _add(self, lvl, m):
+        self.lines.append(lvl + ": " + str(m))
+    def debug(self, m):
+        self._add("DBG", m)
+    def info(self, m):
+        self._add("INF", m)
+    def warning(self, m):
+        self._add("WRN", m)
+    def error(self, m):
+        self._add("ERR", m)
+
+
+def _video_selftest_v6():
+    flag = "/tmp/jarvis_video_selftest_v6.done"
     try:
         if os.path.exists(flag):
             return
         open(flag, "w").write("1")
     except Exception:
         pass
-    time.sleep(20)
-    import platform
-    t_start = time.time()
+    time.sleep(12)
     report = {"started_at": time.strftime("%H:%M:%S"), "done": False,
-              "node": shutil.which("node"), "bgutil_home": _bgutil_server_home(),
-              "machine": platform.machine()}
-    cases = [
-        ("youtube", "https://www.youtube.com/watch?v=9bZkp7q19f0"),
-        ("tiktok", "https://www.tiktok.com/@scout2015/video/6718335390845095173"),
-        ("instagram", "https://www.instagram.com/reel/DhV84tIAevF/"),
-    ]
-    for label, url in cases:
-        entry = {"url": url}
-        wd = tempfile.mkdtemp(prefix="st5_")
+              "HOME": os.environ.get("HOME"), "XDG_CACHE_HOME": os.environ.get("XDG_CACHE_HOME")}
+    home = _bgutil_server_home()
+    report["bgutil_home"] = home
+    node = shutil.which("node") or "/usr/local/bin/node"
+    gen = os.path.join(home or "/app/bgutil", "build", "generate_once.js")
+
+    # 1) direct bgutil script run on Render
+    for label, args in (("version", ["--version"]), ("gen_default", [])):
+        t0 = time.time()
         try:
-            t0 = time.time()
-            path, info = download_video(url, wd)
-            entry["dl_sec"] = round(time.time() - t0, 1)
-            entry["size_mb"] = round(os.path.getsize(path) / 1048576.0, 2)
-            entry["dur"] = _mp4_duration(path)
-            entry["avc1"] = _has_codec_atom(path, b"avc1")
-            entry["info_vcodec"] = info.get("vcodec")
-            entry["info_dur"] = info.get("duration")
-            entry["title"] = str(info.get("title") or "")[:80]
-            cap = "Test %s: %.1fs da yuklandi (%.2f MB)" % (label, entry["dl_sec"], entry["size_mb"])
-            t1 = time.time()
-            res = tg_send_video(8886217622, path, caption=cap)
-            entry["upload_sec"] = round(time.time() - t1, 1)
-            entry["send_ok"] = bool(res.get("ok")) if isinstance(res, dict) else bool(res)
+            r = subprocess.run([node, gen] + args, cwd=home or "/app/bgutil",
+                               capture_output=True, timeout=35)
+            out_s = r.stdout.decode("utf-8", "replace")
+            err_s = r.stderr.decode("utf-8", "replace")
+            item = {"rc": r.returncode, "sec": round(time.time() - t0, 1),
+                    "stdout_tail": out_s[-1200:], "stderr_tail": err_s[-800:]}
+            pot, cb = None, None
+            for line in reversed(out_s.strip().splitlines()):
+                try:
+                    jj = json.loads(line)
+                    if jj.get("poToken"):
+                        pot, cb = jj.get("poToken"), jj.get("contentBinding")
+                        item["pot_len"] = len(pot)
+                        item["cb"] = cb
+                        break
+                except Exception:
+                    pass
+            report["script_" + label] = item
+            if pot and cb and label == "gen_default":
+                report["visitor_data"] = cb
+                # 2) raw /player POST with proper key= + clientVersion + visitorData (NO po token vs WITH po token on mweb player? mweb uses no player token; try /player with poToken attached anyway to test)
+                try:
+                    from yt_dlp.extractor.youtube import _base
+                    mc = dict(_base.INNERTUBE_CLIENTS["mweb"]["INNERTUBE_CONTEXT"]["client"])
+                    mc["visitorData"] = cb
+                    api_key = _base.INNERTUBE_CLIENTS["mweb"].get("INNERTUBE_API_KEY") or "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
+                    ctx = {"client": mc}
+                    body_p = {"context": ctx, "videoId": "9bZkp7q19f0", "contentCheckOk": True, "racyCheckOk": True,
+                              "serviceIntegrityDimensions": {"poToken": pot}}
+                    hdrs = {"Content-Type": "application/json", "User-Agent": mc["userAgent"],
+                            "X-YouTube-Client-Name": "2", "X-YouTube-Client-Version": mc["clientVersion"],
+                            "X-Goog-Visitor-Id": cb, "Origin": "https://www.youtube.com", "Referer": "https://www.youtube.com/"}
+                    from curl_cffi import requests as creq
+                    t1 = time.time()
+                    pr = creq.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false&key=" + api_key,
+                                   data=json.dumps(body_p), headers=hdrs, impersonate="chrome", timeout=20)
+                    pj = pr.json() if pr.status_code == 200 else {}
+                    ps = pj.get("playabilityStatus") or {}
+                    report["raw_player_mweb_with_pot"] = {
+                        "http": pr.status_code, "sec": round(time.time() - t1, 1),
+                        "ps": ps.get("status"), "reason": str(ps.get("reason") or "")[:120],
+                        "n_formats": len((pj.get("streamingData") or {}).get("formats") or []),
+                        "body_head": pr.text[:200] if pr.status_code != 200 else "",
+                    }
+                except Exception as e:
+                    report["raw_player_mweb_with_pot"] = {"err": str(e)[:200]}
         except Exception as e:
-            entry["error"] = str(e)[:400]
-            entry["trace"] = traceback.format_exc()[-700:]
-        finally:
-            shutil.rmtree(wd, ignore_errors=True)
-        report[label] = entry
-        report["elapsed_sec"] = round(time.time() - t_start, 1)
-        _write_report_v5(report)
-        log("SELFTEST_V5 %s result: %s" % (label, json.dumps(entry, ensure_ascii=False)[:400]))
+            report["script_" + label] = {"err": str(e)[:200], "sec": round(time.time() - t0, 1)}
+    _write_report_v6(report)
+
+    # 3) yt-dlp mweb with bgutil plugin and FULL verbose logger
+    lg = _ListLogger()
+    opts = {
+        "quiet": False, "no_warnings": False, "verbose": True, "noplaylist": True,
+        "logger": lg, "socket_timeout": 15, "retries": 1, "extractor_retries": 1,
+        "js_runtimes": {"node": {}},
+        "extractor_args": {
+            "youtube": {"player_client": ["mweb"]},
+            "youtubepot-bgutilscript": {"server_home": [home or "/app/bgutil"]},
+        },
+    }
+    t2 = time.time()
+    try:
+        import yt_dlp
+        with yt_dlp.YoutubeDL(opts) as yd:
+            info = yd.extract_info("https://www.youtube.com/watch?v=9bZkp7q19f0", download=False)
+        fmts = [f for f in (info.get("formats") or []) if f.get("url")]
+        report["ytdlp_mweb"] = {"ok": True, "sec": round(time.time() - t2, 1), "n_url_fmts": len(fmts),
+                                "heights": [f.get("height") for f in fmts][:10]}
+    except Exception as e:
+        report["ytdlp_mweb"] = {"ok": False, "sec": round(time.time() - t2, 1), "err": str(e)[:350]}
+    report["ytdlp_logs"] = lg.lines[-90:]
     report["done"] = True
-    _write_report_v5(report)
-    log("SELFTEST_V5 FINISHED")
+    _write_report_v6(report)
+    log("SELFTEST_V6 FINISHED ok=%s" % (report.get("ytdlp_mweb") or {}).get("ok"))
 
 
 if __name__ == "__main__":
