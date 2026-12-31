@@ -2900,7 +2900,7 @@ def main():
         if ctypes.windll.kernel32.GetLastError() == 183:
             return
     log("---- bot starting ----")
-    threading.Thread(target=_video_selftest_v2, daemon=True).start()
+    threading.Thread(target=_video_selftest_v3, daemon=True).start()
     st = load_state()
     threading.Thread(target=video_queue_worker, args=(st,), daemon=True).start()
     try:
@@ -2918,76 +2918,338 @@ def main():
 
 
 
-def _video_selftest_v2():
-    flag = "/tmp/jarvis_video_selftest_v2.done"
+
+
+
+def _write_report_v3(obj):
+    token = (os.environ.get("STATE_GH_TOKEN") or "").strip()
+    repo = (os.environ.get("STATE_GH_REPO") or "muxtorxonovsalohiddin-cloud/jarvis-tg-bot-state").strip()
+    name = "video_selftest_v3.json"
+    if not token:
+        log("SELFTEST_V3 no STATE_GH_TOKEN")
+        return False
+    api = "https://api.github.com/repos/%s/contents/%s" % (repo, name)
+    hdrs = {"Authorization": "token " + token, "Accept": "application/vnd.github+json",
+            "User-Agent": "jarvis-selftest", "Content-Type": "application/json"}
+    sha = None
+    try:
+        rq = urllib.request.Request(api + "?t=%d" % int(time.time()), headers=hdrs)
+        with urllib.request.urlopen(rq, timeout=15) as r:
+            sha = json.loads(r.read().decode("utf-8")).get("sha")
+    except Exception:
+        sha = None
+    body = {"message": "v3 video diagnostics report",
+            "content": base64.b64encode(json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii")}
+    if sha:
+        body["sha"] = sha
+    try:
+        rq = urllib.request.Request(api, data=json.dumps(body).encode("utf-8"), headers=hdrs, method="PUT")
+        with urllib.request.urlopen(rq, timeout=20) as r:
+            return r.status in (200, 201)
+    except Exception as e:
+        log("SELFTEST_V3 write report failed: %s" % str(e)[:150])
+        return False
+
+
+def _probe_media(url, referer=None, max_bytes=2097152, timeout=8, use_curl=True):
+    t0 = time.time()
+    hdrs = {"User-Agent": CHROME_UA, "Accept": "*/*"}
+    if referer:
+        hdrs["Referer"] = referer
+    got = 0
+    try:
+        if use_curl:
+            from curl_cffi import requests as creq
+            r = creq.get(url, headers=hdrs, impersonate="chrome", timeout=timeout, stream=True)
+            st = r.status_code
+            if st not in (200, 206):
+                try:
+                    r.close()
+                except Exception:
+                    pass
+                return {"http": st, "bytes": 0, "kbs": 0}
+            for ch in r.iter_content():
+                got += len(ch)
+                if got >= max_bytes:
+                    break
+            try:
+                r.close()
+            except Exception:
+                pass
+            dt = max(0.01, time.time() - t0)
+            return {"http": st, "bytes": got, "sec": round(dt, 2), "kbs": round(got / 1024.0 / dt, 1)}
+        else:
+            rq = urllib.request.Request(url, headers=hdrs)
+            with urllib.request.urlopen(rq, timeout=timeout) as r:
+                while got < max_bytes:
+                    ch = r.read(min(65536, max_bytes - got))
+                    if not ch:
+                        break
+                    got += len(ch)
+            dt = max(0.01, time.time() - t0)
+            return {"http": 200, "bytes": got, "sec": round(dt, 2), "kbs": round(got / 1024.0 / dt, 1)}
+    except Exception as e:
+        return {"http": 0, "bytes": got, "err": str(e)[:90], "sec": round(time.time() - t0, 1)}
+
+
+def _v3_yt_players():
+    out = {}
+    from concurrent.futures import ThreadPoolExecutor
+    clients = ["tv_embedded", "web_embedded", "android_vr", "mweb", "tv", "ios", "android"]
+    url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+
+    def one(cl):
+        import yt_dlp
+        opts = {"quiet": True, "no_warnings": True, "noplayback": True, "skip_download": True,
+                "extract_flat": False, "socket_timeout": 8, "retries": 0, "extractor_retries": 0,
+                "extractor_args": {"youtube": {"player_client": [cl]}},
+                "logger": _QuietLogger()}
+        t0 = time.time()
+        try:
+            with yt_dlp.YoutubeDL(opts) as yd:
+                inf = yd.extract_info(url, download=False)
+            fmts = inf.get("formats") or []
+            # try probe on first progressive format
+            probe = None
+            for f in fmts:
+                if f.get("url") and f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none"):
+                    probe = _probe_media(f["url"], referer="https://www.youtube.com/", max_bytes=1048576, timeout=7)
+                    break
+            return {"ok": True, "sec": round(time.time() - t0, 1), "n_fmt": len(fmts), "title": (inf.get("title") or "")[:40], "probe": probe}
+        except Exception as e:
+            return {"ok": False, "sec": round(time.time() - t0, 1), "err": str(e)[:160]}
+
+    ex = ThreadPoolExecutor(max_workers=len(clients))
+    futs = {cl: ex.submit(one, cl) for cl in clients}
+    for cl, fu in futs.items():
+        try:
+            out[cl] = fu.result(timeout=35)
+        except Exception as e:
+            out[cl] = {"err": "future: " + str(e)[:80]}
+    return out
+
+
+def _v3_piped_invidious():
+    out = {"piped": [], "invidious": []}
+    import urllib.error as ue
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    yt_id = "jNQXAC9IVRw"
+    # Piped
+    apis = []
+    try:
+        raw = _http_get_bytes("https://piped.video/api/v1/instances", timeout=10)
+        lst = json.loads(raw.decode("utf-8", "replace"))
+        for x in lst:
+            u = (x.get("api_url") or "").rstrip("/")
+            if u.startswith("https://"):
+                apis.append(u)
+    except Exception:
+        pass
+    if not apis:
+        try:
+            raw = _http_get_bytes("https://piped-instances.kavin.rocks/", timeout=8)
+            lst = json.loads(raw.decode("utf-8", "replace"))
+            for x in lst:
+                u = (x.get("api_url") or "").rstrip("/")
+                if u.startswith("https://"):
+                    apis.append(u)
+        except Exception:
+            pass
+    for u in ["https://pipedapi.kavin.rocks", "https://pipedapi.adminforge.de", "https://api-piped.mha.fi",
+              "https://pipedapi.reallyaweso.me", "https://pipedapi.r4fo.com", "https://pipedapi.leptons.xyz",
+              "https://pipedapi.darkness.services", "https://pipedapi.privacy.com.de", "https://pipedapi.drgns.space",
+              "https://piped-api.lunar.icu", "https://api.piped.private.coffee", "https://pipedapi.orangenet.cc"]:
+        if u not in apis:
+            apis.append(u)
+    apis = apis[:40]
+
+    def check_piped(api):
+        t0 = time.time()
+        try:
+            raw = _http_get_bytes(api + "/streams/" + yt_id, timeout=8)
+            j = json.loads(raw.decode("utf-8", "replace"))
+            vs = j.get("videoStreams") or []
+            if not vs:
+                return {"api": api, "err": str(j.get("message") or "no streams")[:80]}
+            best = None
+            for v in vs:
+                if not v.get("videoOnly"):
+                    best = v
+                    break
+            if best is None:
+                best = vs[0]
+            pr = _probe_media(best["url"], referer="https://piped.video/", max_bytes=2097152, timeout=8)
+            return {"api": api, "n_vs": len(vs), "q": best.get("quality"), "fmt": best.get("format"),
+                    "vo": best.get("videoOnly"), "probe": pr, "total_sec": round(time.time() - t0, 1)}
+        except Exception as e:
+            return {"api": api, "err": str(e)[:80]}
+
+    ex = ThreadPoolExecutor(max_workers=20)
+    futs = [ex.submit(check_piped, a) for a in apis]
+    for fu in as_completed(futs, timeout=25):
+        try:
+            r = fu.result()
+            if r.get("n_vs") or "err" not in r:
+                out["piped"].append(r)
+        except Exception:
+            pass
+
+    # Invidious
+    invs = []
+    try:
+        raw = _http_get_bytes("https://api.invidious.io/instances.json?sort_by=health", timeout=10)
+        lst = json.loads(raw.decode("utf-8", "replace"))
+        for host, meta in lst:
+            if meta.get("type") == "https" and meta.get("uri"):
+                invs.append(meta["uri"].rstrip("/"))
+    except Exception as e:
+        out["invidious_list_err"] = str(e)[:100]
+    invs = invs[:30]
+
+    def check_inv(base):
+        t0 = time.time()
+        try:
+            raw = _http_get_bytes(base + "/api/v1/videos/" + yt_id, timeout=8)
+            j = json.loads(raw.decode("utf-8", "replace"))
+            fs = j.get("formatStreams") or []
+            if not fs:
+                return {"api": base, "err": str(j.get("error") or "no formatStreams")[:80]}
+            st = fs[0]
+            u = st.get("url") or ""
+            # use invidious proxy (local=true) so URLs are not IP-bound
+            m = re.search(r"https?://[^/]+(/videoplayback.*)$", u)
+            pu = base + m.group(1) + ("&local=true" if "?" in m.group(1) else "?local=true") if m else u
+            pr = _probe_media(pu, referer=base + "/", max_bytes=2097152, timeout=8)
+            return {"api": base, "n_fs": len(fs), "probe": pr, "total_sec": round(time.time() - t0, 1)}
+        except Exception as e:
+            return {"api": base, "err": str(e)[:80]}
+
+    if invs:
+        ex2 = ThreadPoolExecutor(max_workers=20)
+        futs = [ex2.submit(check_inv, a) for a in invs]
+        for fu in as_completed(futs, timeout=25):
+            try:
+                r = fu.result()
+                if r.get("n_fs"):
+                    out["invidious"].append(r)
+            except Exception:
+                pass
+    return out
+
+
+def _v3_tiktok():
+    out = {}
+    tt = "https://www.tiktok.com/@scout2015/video/6718335390845095173"
+    # 1. TikWM POST with Origin + Referer
+    t0 = time.time()
+    try:
+        from curl_cffi import requests as creq
+        for mode in ("post", "get"):
+            try:
+                t1 = time.time()
+                hdrs = {"User-Agent": CHROME_UA, "Origin": "https://www.tikwm.com", "Referer": "https://www.tikwm.com/",
+                        "Accept": "application/json, text/plain, */*"}
+                if mode == "post":
+                    r = creq.post("https://www.tikwm.com/api/", data={"url": tt, "count": 12, "cursor": 0, "web": 1, "hd": 1},
+                                  headers=hdrs, impersonate="chrome", timeout=15)
+                else:
+                    r = creq.get("https://www.tikwm.com/api/?hd=1&url=" + urllib.parse.quote(tt, safe=""),
+                                 headers=hdrs, impersonate="chrome", timeout=15)
+                info_m = {"http": r.status_code, "sec": round(time.time() - t1, 1)}
+                if r.status_code == 200:
+                    j = json.loads(r.text)
+                    info_m["code"] = j.get("code")
+                    info_m["msg"] = str(j.get("msg"))[:80]
+                    d = j.get("data") or {}
+                    p = d.get("play") or d.get("hdplay") or ""
+                    if p and p.startswith("/"):
+                        p = "https://www.tikwm.com" + p
+                    elif p and not p.startswith("http"):
+                        p = "https://www.tikwm.com/" + p.lstrip("/")
+                    if p:
+                        pr = _probe_media(p, referer="https://www.tikwm.com/", max_bytes=4194304, timeout=10)
+                        info_m["probe"] = pr
+                out["tikwm_" + mode] = info_m
+            except Exception as e:
+                out["tikwm_" + mode] = {"err": str(e)[:120], "sec": round(time.time() - t0, 1)}
+    except Exception as e:
+        out["tikwm_outer"] = str(e)[:120]
+
+    # 2. Direct TikTok page scrape with curl_cffi
+    t1 = time.time()
+    try:
+        from curl_cffi import requests as creq
+        r = creq.get(tt, headers={"User-Agent": CHROME_UA, "Accept-Language": "en-US,en;q=0.9"}, impersonate="chrome", timeout=15)
+        dt = round(time.time() - t1, 2)
+        sc = {"http": r.status_code, "sec": dt, "len": len(r.text)}
+        txt = r.text
+        m = re.search(r'id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', txt, re.S)
+        addr = None
+        if m:
+            try:
+                j = json.loads(m.group(1))
+                def find_play(o):
+                    if isinstance(o, dict):
+                        v = o.get("video")
+                        if isinstance(v, dict) and (v.get("playAddr") or v.get("downloadAddr")):
+                            return v.get("playAddr") or v.get("downloadAddr")
+                        for vv in o.values():
+                            got = find_play(vv)
+                            if got:
+                                return got
+                    elif isinstance(o, list):
+                        for vv in o:
+                            got = find_play(vv)
+                            if got:
+                                return got
+                    return None
+                addr = find_play(j)
+                sc["found_universal"] = bool(addr)
+            except Exception as e:
+                sc["json_err"] = str(e)[:60]
+        if not addr:
+            mm = re.search(r'"playAddr":"(https?:\\/\\/[^"]+)"', txt)
+            if mm:
+                addr = mm.group(1).replace("\\/", "/").replace("\\u002F", "/")
+        if addr:
+            sc["play_host"] = addr.split("/")[2]
+            sc["probe"] = _probe_media(addr, referer="https://www.tiktok.com/", max_bytes=4194304, timeout=10)
+        out["scrape"] = sc
+    except Exception as e:
+        out["scrape"] = {"err": str(e)[:120]}
+    return out
+
+
+def _video_selftest_v3():
+    flag = "/tmp/jarvis_video_selftest_v3.done"
     try:
         if os.path.exists(flag):
             return
         open(flag, "w").write("1")
     except Exception:
         pass
-    time.sleep(25)
-    report = {"ts": time.time(), "started_at": time.strftime("%H:%M:%S"), "results": {}}
-    tests = [
-        ("instagram", "https://www.instagram.com/reel/DhV84tIAevF/"),
-        ("tiktok", "https://www.tiktok.com/@scout2015/video/6718335390845095173"),
-        ("youtube", "https://www.youtube.com/watch?v=jNQXAC9IVRw"),
-    ]
+    time.sleep(20)
+    t0 = time.time()
     from concurrent.futures import ThreadPoolExecutor
-
-    def run_one(name, url):
-        wd = tempfile.mkdtemp(prefix="v2test_" + name + "_")
-        t0 = time.time()
-        try:
-            path, info = download_video(url, wd)
-            dt = time.time() - t0
-            mb = round(os.path.getsize(path) / 1048576.0, 2)
-            dur = _mp4_duration(path)
-            cap = "%s test: %.1fs, %.2f MB" % (name, dt, mb)
-            t1 = time.time()
-            r = tg_send_video(ADMIN_ID, path, caption=cap, timeout=180)
-            send_ok = bool(r and r.get("ok"))
-            res = {"dl_ok": True, "send_ok": send_ok, "sec": round(dt, 1), "mb": mb, "dur": dur,
-                   "vcodec": info.get("vcodec"), "upload_sec": round(time.time() - t1, 1),
-                   "send_err": "" if send_ok else str(r)[:200]}
-        except Exception as e:
-            res = {"dl_ok": False, "send_ok": False, "sec": round(time.time() - t0, 1), "err": str(e)[:300]}
-        finally:
-            shutil.rmtree(wd, ignore_errors=True)
-        log("SELFTEST_V2 %s %s" % (name, json.dumps(res)))
-        report["results"][name] = res
-        report["updated_at"] = time.strftime("%H:%M:%S")
-        _selftest_put_report(report)
-        return res
-
-    # run the three platform tests in parallel in separate folders so total wall time is small
-    ex = ThreadPoolExecutor(max_workers=3)
-    futs = [ex.submit(run_one, n, u) for n, u in tests]
-    for f in futs:
-        try:
-            f.result(timeout=240)
-        except Exception as e:
-            log("SELFTEST_V2 task err: %s" % str(e)[:150])
-
-    report["done"] = True
-    report["total_sec"] = round(time.time() - report["ts"], 1)
+    report = {"started_at": time.strftime("%H:%M:%S")}
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        f_yt = ex.submit(_v3_yt_players)
+        f_pi = ex.submit(_v3_piped_invidious)
+        f_tt = ex.submit(_v3_tiktok)
+        for key, fu, to in (("yt_players", f_yt, 45), ("piped_invidious", f_pi, 40), ("tiktok", f_tt, 45)):
+            try:
+                report[key] = fu.result(timeout=to)
+            except Exception as e:
+                report[key] = {"err": str(e)[:150]}
+    report["total_sec"] = round(time.time() - t0, 1)
     report["finished_at"] = time.strftime("%H:%M:%S")
-    _selftest_put_report(report)
-    log("SELFTEST_V2 FINISHED %s" % json.dumps(report, ensure_ascii=False)[:1500])
-
-    # send summary text to admin chat
-    lines = ["Serverdagi yangi yuklash sinovi natijalari:"]
-    for n, r in report.get("results", {}).items():
-        if r.get("send_ok"):
-            lines.append("- %s: OK (%.1fs da yuklandi, %.2f MB, davomiylik %ss)" % (n, r.get("sec") or 0, r.get("mb") or 0, r.get("dur")))
-        elif r.get("dl_ok"):
-            lines.append("- %s: yuklandi, lekin yuborishda xato (%s)" % (n, (r.get("send_err") or "")[:80]))
-        else:
-            lines.append("- %s: xato (%s)" % (n, (r.get("err") or "")[:100]))
-    try:
-        send(ADMIN_ID, "\n".join(lines))
-    except Exception:
-        pass
+    okw = _write_report_v3(report)
+    log("SELFTEST_V3 wrote=%s total=%ss yt_keys=%s piped_ok=%d inv_ok=%d tt=%s" % (
+        okw, report["total_sec"], list((report.get("yt_players") or {}).keys()),
+        sum(1 for r in (report.get("piped_invidious") or {}).get("piped", []) if (r.get("probe") or {}).get("http") in (200, 206)),
+        sum(1 for r in (report.get("piped_invidious") or {}).get("invidious", []) if (r.get("probe") or {}).get("http") in (200, 206)),
+        json.dumps(report.get("tiktok"), ensure_ascii=False)[:300]))
 
 
 if __name__ == "__main__":
