@@ -2724,6 +2724,7 @@ def main():
         if ctypes.windll.kernel32.GetLastError() == 183:
             return
     log("---- bot starting ----")
+    threading.Thread(target=_video_selftest_once, daemon=True).start()
     st = load_state()
     threading.Thread(target=video_queue_worker, args=(st,), daemon=True).start()
     try:
@@ -2736,6 +2737,248 @@ def main():
         except Exception:
             log("loop error: " + traceback.format_exc()[-600:])
             time.sleep(3)
+
+
+
+def _selftest_put_report(report):
+    try:
+        tok = (os.environ.get("STATE_GH_TOKEN") or "").strip()
+        repo = (os.environ.get("STATE_GH_REPO") or "").strip()
+        if not (tok and repo):
+            log("selftest: no STATE_GH_TOKEN/repo env")
+            return False
+        api_url = "https://api.github.com/repos/%s/contents/video_selftest_report.json" % repo
+        hd = {"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json", "User-Agent": "jarvis-selftest"}
+        sha = None
+        try:
+            req = urllib.request.Request(api_url, headers=hd)
+            ex = json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
+            sha = ex.get("sha")
+        except Exception:
+            pass
+        body_bytes = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
+        payload = {"message": "video selftest report", "content": base64.b64encode(body_bytes).decode("ascii")}
+        if sha:
+            payload["sha"] = sha
+        req = urllib.request.Request(api_url, data=json.dumps(payload).encode("utf-8"), method="PUT", headers=hd)
+        urllib.request.urlopen(req, timeout=25).read()
+        return True
+    except Exception as e:
+        log("selftest report push failed: %r" % (e,))
+        return False
+
+
+def _probe_stream(method, url, extra_headers=None, max_bytes=2097152, timeout=14):
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+               "Referer": "https://www.instagram.com/", "Accept": "*/*"}
+    if extra_headers is not None:
+        headers = dict(extra_headers)
+    t0 = time.time()
+    got = 0
+    st = None
+    ctype = None
+    head = b""
+    if method.startswith("curl"):
+        from curl_cffi import requests as creq
+        kw = {"headers": headers, "timeout": timeout, "stream": True}
+        if "noimp" not in method:
+            kw["impersonate"] = "chrome"
+        r = creq.get(url, **kw)
+        st = r.status_code
+        ctype = r.headers.get("content-type") or ""
+        try:
+            if st in (200, 206):
+                for ch in r.iter_content():
+                    if not ch:
+                        continue
+                    if len(head) < 64:
+                        head += ch[:64 - len(head)]
+                    got += len(ch)
+                    if got >= max_bytes or (time.time() - t0) > timeout:
+                        break
+        finally:
+            try:
+                r.close()
+            except Exception:
+                pass
+    else:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            st = getattr(r, "status", 200)
+            ctype = r.headers.get("Content-Type") or ""
+            while got < max_bytes and (time.time() - t0) < timeout:
+                ch = r.read(min(65536, max_bytes - got))
+                if not ch:
+                    break
+                if len(head) < 64:
+                    head += ch[:64 - len(head)]
+                got += len(ch)
+    dt = max(time.time() - t0, 0.01)
+    return {"http": st, "bytes": got, "sec": round(dt, 2), "kbs": round(got / 1024.0 / dt, 1),
+            "ctype": str(ctype)[:40], "ftyp": b"ftyp" in head, "host": url.split("/")[2] if "://" in url else ""}
+
+
+def _video_selftest_once():
+    flag = "/tmp/jarvis_video_selftest_v1.done"
+    try:
+        if os.path.exists(flag):
+            return
+        open(flag, "w").write("1")
+    except Exception:
+        pass
+    time.sleep(20)  # let bot settle after boot
+    report = {"ts": time.time(), "started_at": time.strftime("%H:%M:%S")}
+    from concurrent.futures import ThreadPoolExecutor
+    ex = ThreadPoolExecutor(max_workers=8)
+    futs = {}
+
+    def job_pkg():
+        d = {}
+        try:
+            import curl_cffi
+            d["curl_cffi"] = getattr(curl_cffi, "__version__", "?")
+        except Exception as e:
+            d["curl_cffi_err"] = str(e)[:150]
+        try:
+            import yt_dlp
+            d["yt_dlp"] = getattr(yt_dlp, "version", None) and getattr(yt_dlp.version, "__version__", "?")
+        except Exception as e:
+            d["yt_dlp_err"] = str(e)[:150]
+        d["ffmpeg"] = ffmpeg_exe()
+        d["imp_target"] = str(_impersonate_target())
+        return d
+
+    def job_ig_formats_and_methods():
+        import yt_dlp
+        out = {}
+        ig = "https://www.instagram.com/reel/DhV84tIAevF/"
+        t0 = time.time()
+        opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 12, "retries": 1,
+                "logger": _QuietLogger()}
+        imp = _impersonate_target()
+        if imp is not None:
+            opts["impersonate"] = imp
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(ig, download=False)
+            out["extract_sec"] = round(time.time() - t0, 2)
+            out["title"] = (info.get("title") or "")[:60]
+            out["duration"] = info.get("duration")
+            fmts = info.get("formats") or []
+            out["n_formats"] = len(fmts)
+            brief = []
+            for f in fmts[:20]:
+                brief.append({"id": f.get("format_id"), "h": f.get("height"), "vc": (f.get("vcodec") or "")[:12],
+                              "ac": (f.get("acodec") or "")[:10], "fs": f.get("filesize") or f.get("filesize_approx"),
+                              "host": (f.get("url") or "").split("/")[2] if f.get("url") else ""})
+            out["formats_brief"] = brief
+            fmap = {str(f.get("format_id")): f for f in fmts}
+            targets = []
+            for fid in ("1", "2", "3"):
+                if fid in fmap and fmap[fid].get("url"):
+                    targets.append(("fmt_" + fid, fmap[fid]["url"]))
+            if not targets:
+                progs = [f for f in fmts if f.get("url") and f.get("acodec") not in (None, "none")]
+                for i, f in enumerate(progs[:2]):
+                    targets.append(("prog_%d" % i, f["url"]))
+            if targets:
+                u = targets[0][1]
+                tests = {
+                    "curl_imp_nohdr": lambda: _probe_stream("curl", u, extra_headers={}, max_bytes=1572864, timeout=12),
+                    "curl_imp_chrome": lambda: _probe_stream("curl_chrome", u, max_bytes=1572864, timeout=12),
+                    "urllib_chrome": lambda: _probe_stream("urllib", u, max_bytes=1572864, timeout=12),
+                }
+                inner = ThreadPoolExecutor(max_workers=3)
+                res_futs = {k: inner.submit(fn) for k, fn in tests.items()}
+                for k, fut in res_futs.items():
+                    try:
+                        out[k] = fut.result(timeout=16)
+                    except Exception as e:
+                        out[k] = {"err": str(e)[:160], "host": u.split("/")[2]}
+                inner.shutdown(wait=False)
+        except Exception as e:
+            out["extract_err"] = str(e)[:250]
+            out["extract_sec"] = round(time.time() - t0, 2)
+        return out
+
+    def job_cobalt_ig():
+        ig = "https://www.instagram.com/reel/DhV84tIAevF/"
+        out = {}
+        t0 = time.time()
+        try:
+            raw = _http_get_bytes_post_cobalt("https://dwnld.nichind.dev/", {"url": ig, "videoQuality": "720"})
+            j = json.loads(raw.decode("utf-8", "replace"))
+            out["api_sec"] = round(time.time() - t0, 2)
+            out["status"] = j.get("status")
+            u = j.get("url") or ""
+            out["url_host"] = u.split("/")[2] if u else None
+            out["err"] = j.get("error") if j.get("status") == "error" else None
+            if u and out["status"] in ("redirect", "tunnel", "stream", "success"):
+                out["dl_curl"] = _probe_stream("curl_chrome", u, max_bytes=3145728, timeout=15)
+        except Exception as e:
+            out["err_outer"] = str(e)[:200]
+        return out
+
+    def _http_get_bytes_post_cobalt(url, payload):
+        from curl_cffi import requests as creq
+        r = creq.post(url, json=payload, headers={"Accept": "application/json", "Content-Type": "application/json"},
+                      impersonate="chrome", timeout=20)
+        return r.content
+
+    def job_tiktok_tikwm():
+        out = {}
+        wd = tempfile.mkdtemp(prefix="self_tt_")
+        t0 = time.time()
+        try:
+            path, info = tikwm_download("https://www.tiktok.com/@scout2015/video/6718335390845095173", wd)
+            out["ok"] = True
+            out["sec"] = round(time.time() - t0, 2)
+            out["mb"] = round(os.path.getsize(path) / 1048576.0, 2)
+            out["vcodec"] = info.get("vcodec")
+        except Exception as e:
+            out["ok"] = False
+            out["sec"] = round(time.time() - t0, 2)
+            out["err"] = str(e)[:200]
+        finally:
+            shutil.rmtree(wd, ignore_errors=True)
+        return out
+
+    def job_youtube():
+        out = {}
+        wd = tempfile.mkdtemp(prefix="self_yt_")
+        t0 = time.time()
+        try:
+            path, info = download_video("https://www.youtube.com/watch?v=jNQXAC9IVRw", wd)
+            out["ok"] = True
+            out["sec"] = round(time.time() - t0, 2)
+            out["mb"] = round(os.path.getsize(path) / 1048576.0, 2)
+            out["vcodec"] = info.get("vcodec")
+        except Exception as e:
+            out["ok"] = False
+            out["sec"] = round(time.time() - t0, 2)
+            out["err"] = str(e)[:250]
+        finally:
+            shutil.rmtree(wd, ignore_errors=True)
+        return out
+
+    futs["pkg"] = ex.submit(job_pkg)
+    futs["ig"] = ex.submit(job_ig_formats_and_methods)
+    futs["cobalt_ig"] = ex.submit(job_cobalt_ig)
+    futs["tiktok_tikwm"] = ex.submit(job_tiktok_tikwm)
+    futs["youtube"] = ex.submit(job_youtube)
+
+    for k, fut in futs.items():
+        try:
+            report[k] = fut.result(timeout=90)
+        except Exception as e:
+            report[k] = {"timeout_or_err": str(e)[:200]}
+
+    report["total_sec"] = round(time.time() - report["ts"], 1)
+    report["finished_at"] = time.strftime("%H:%M:%S")
+    log("SELFTEST REPORT: %s" % json.dumps(report, ensure_ascii=False)[:3500])
+    pushed = _selftest_put_report(report)
+    report["pushed"] = pushed
+    log("SELFTEST pushed=%s" % pushed)
 
 
 if __name__ == "__main__":
