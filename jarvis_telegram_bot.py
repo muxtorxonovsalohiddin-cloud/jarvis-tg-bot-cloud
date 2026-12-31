@@ -430,8 +430,11 @@ def ensure_playable_mp4(path, info, ff):
 
 
 def _ig_referer(url):
-    if "tiktok" in url or "tikwm" in url:
+    u = (url or "").lower()
+    if "tiktok" in u or "tikwm" in u:
         return "https://www.tiktok.com/"
+    if "googlevideo" in u or "youtube" in u or "youtu.be" in u:
+        return "https://www.youtube.com/"
     return "https://www.instagram.com/"
 
 
@@ -439,7 +442,7 @@ def _is_instagram_url(url):
     return "instagram.com" in (url or "").lower() or "instagr.am" in (url or "").lower()
 
 
-def instagram_direct_download(info, workdir, ff):
+def instagram_direct_download(info, workdir, ff, timeout=22):
     """Download IG progressive MP4s (H.264+AAC) directly over HTTP with Chrome UA + Referer (fast on cloud IPs)."""
     formats = info.get("formats") or []
     progs = []
@@ -478,13 +481,13 @@ def instagram_direct_download(info, workdir, ff):
         try:
             vpath = os.path.join(workdir, "v_%d.mp4" % idx)
             ref = vf.get("referer") or _ig_referer(vf["url"])
-            got, dt = stream_download(vf["url"], vpath, referer=ref, timeout=22)
-            log("ig direct part video #%d downloaded %.2f MB in %.1fs url=%s" % (idx, got / 1048576.0, dt, (vf["url"].split("/")[2] if "://" in vf["url"] else "")))
+            got, dt = stream_download(vf["url"], vpath, referer=ref, timeout=timeout)
+            log("direct part video #%d downloaded %.2f MB in %.1fs url=%s" % (idx, got / 1048576.0, dt, (vf["url"].split("/")[2] if "://" in vf["url"] else "")))
             path = vpath
             if af is not None:
                 apath = os.path.join(workdir, "a_%d.m4a" % idx)
                 try:
-                    agot, adt = stream_download(af["url"], apath, referer=_ig_referer(af["url"]), timeout=20)
+                    agot, adt = stream_download(af["url"], apath, referer=_ig_referer(af["url"]), timeout=min(20, timeout))
                 except Exception:
                     agot = 0
                 merged = os.path.join(workdir, "merged_%d.mp4" % idx)
@@ -493,12 +496,12 @@ def instagram_direct_download(info, workdir, ff):
                                        capture_output=True, timeout=60)
                     if r.returncode == 0 and os.path.exists(merged) and os.path.getsize(merged) > 20000:
                         path = merged
-                        log("ig dash merged (%.2f MB)" % (os.path.getsize(merged) / 1048576.0))
+                        log("direct dash merged (%.2f MB)" % (os.path.getsize(merged) / 1048576.0))
             dur = _mp4_duration(path)
             # guard against tiny thumbnail/intro clips if duration known
             if dur is not None and orig_dur and orig_dur >= 8 and dur < max(2.0, orig_dur * 0.3):
                 last_err = RuntimeError("preview clip only (%.2fs vs %ss)" % (dur, orig_dur))
-                log("ig direct candidate %d rejected: %s" % (idx, last_err))
+                log("direct candidate %d rejected: %s" % (idx, last_err))
                 continue
             vc = vf.get("vcodec") or ("avc1" if _has_codec_atom(path, b"avc1") else "")
             info2 = dict(info)
@@ -511,14 +514,14 @@ def instagram_direct_download(info, workdir, ff):
             return path, info2
         except Exception as e:
             last_err = e
-            log("ig direct candidate %d failed: %s" % (idx, str(e)[:180]))
+            log("direct candidate %d failed: %s" % (idx, str(e)[:180]))
     raise last_err if isinstance(last_err, Exception) else RuntimeError("instagram direct download failed")
 
 
 def tikwm_download(url, workdir):
     """Free TikTok downloader via TikWM."""
     api = "https://www.tikwm.com/api/?hd=1&url=" + urllib.parse.quote(url, safe="")
-    raw = _http_get_bytes(api, referer="https://www.tikwm.com/", timeout=20)
+    raw = _http_get_bytes(api, referer="https://www.tikwm.com/", timeout=8)
     data = json.loads(raw.decode("utf-8", "replace"))
     if data.get("code") != 0 or not isinstance(data.get("data"), dict):
         raise RuntimeError("tikwm: %s" % (str(data.get("msg") or "no data")[:120]))
@@ -575,6 +578,9 @@ def _dl_with_ytdlp(url, workdir, base, info, fmts):
         if _is_instagram_url(url):
             hh.setdefault("Referer", "https://www.instagram.com/")
             hh.setdefault("Accept", "*/*")
+        elif "tiktok" in url.lower():
+            hh.setdefault("Referer", "https://www.tiktok.com/")
+            hh.setdefault("Accept", "*/*")
         opts["http_headers"] = hh
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -618,6 +624,84 @@ def _ytdlp_extract(url, opts):
     return info
 
 
+def _bgutil_server_home():
+    candidates = []
+    env_home = (os.environ.get("BGUTIL_SERVER_HOME") or "").strip()
+    if env_home:
+        candidates.append(env_home)
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        candidates.append(os.path.join(here, "bgutil"))
+    except Exception:
+        pass
+    candidates.append("/app/bgutil")
+    for c in candidates:
+        if c and os.path.isfile(os.path.join(c, "build", "generate_once.js")):
+            return c
+    return None
+
+
+def youtube_pot_download(url, workdir, ff):
+    """Download YouTube via mweb client with bgutil PO token plugin + direct HTTP streaming."""
+    home = _bgutil_server_home()
+    if not home:
+        raise RuntimeError("bgutil server not installed")
+    opts = {"quiet": True, "no_warnings": True, "noprogress": True, "logger": _QuietLogger(),
+            "noplaylist": True, "restrictfilenames": True,
+            "socket_timeout": 15, "retries": 2, "fragment_retries": 2, "file_access_retries": 1,
+            "extractor_retries": 1, "nocheckcertificate": True,
+            "outtmpl": os.path.join(workdir, "vid.%(ext)s"), "merge_output_format": "mp4",
+            "js_runtimes": {"node": {}},
+            "extractor_args": {
+                "youtube": {"player_client": ["mweb"]},
+                "youtubepot-bgutilscript": {"server_home": [home]},
+            }}
+    if ff:
+        opts["ffmpeg_location"] = ff
+    t0 = time.time()
+    info = _ytdlp_extract(url, opts)
+    if not info:
+        raise RuntimeError("youtube extract returned nothing")
+    ex_sec = time.time() - t0
+    formats = info.get("formats") or []
+    progs = []
+    for f in formats:
+        u = f.get("url")
+        if not u:
+            continue
+        vc, ac = f.get("vcodec"), f.get("acodec")
+        if vc in (None, "none") or ac in (None, "none"):
+            continue
+        fsz = f.get("filesize") or f.get("filesize_approx") or 0
+        if fsz and fsz > TG_UPLOAD_LIMIT:
+            continue
+        progs.append(f)
+    progs.sort(key=lambda f: (0 if 360 <= (f.get("height") or 0) <= 720 else 1, -(f.get("height") or 0)))
+    log("youtube pot extract %.1fs: total formats=%d progressive=%d" % (ex_sec, len(formats), len(progs)))
+    last_err = None
+    if progs:
+        try:
+            sub = dict(info, formats=progs[:4])
+            path, info2 = instagram_direct_download(sub, workdir, ff, timeout=40)
+            if os.path.getsize(path) <= TG_UPLOAD_LIMIT:
+                info2 = dict(info2)
+                info2.setdefault("duration", info.get("duration"))
+                return path, info2
+        except Exception as e:
+            last_err = e
+            log("youtube direct progressive failed: %s" % str(e)[:180])
+    for fmt in ("18/b[ext=mp4][vcodec^=avc1]/b[ext=mp4]", "b"):
+        try:
+            path, info2 = _dl_with_ytdlp(url, workdir, opts, info, [fmt])
+            path = ensure_playable_mp4(path, info2, ff)
+            if os.path.getsize(path) <= TG_UPLOAD_LIMIT:
+                return path, info2
+        except Exception as e:
+            last_err = e
+            log("youtube ytdlp fallback %s failed: %s" % (fmt, str(e)[:180]))
+    raise last_err if isinstance(last_err, Exception) else RuntimeError("youtube pot download failed")
+
+
 def download_video(url, workdir):
     import yt_dlp
     os.makedirs(workdir, exist_ok=True)
@@ -627,12 +711,6 @@ def download_video(url, workdir):
     is_ig = _is_instagram_url(url)
     imp = _impersonate_target()
 
-    if is_tt:
-        try:
-            return tikwm_download(url, workdir)
-        except Exception as e:
-            log("tikwm failed (%s), trying yt-dlp" % str(e)[:200])
-
     base = {"quiet": True, "no_warnings": True, "noprogress": True, "logger": _QuietLogger(),
             "noplaylist": True, "restrictfilenames": True,
             "socket_timeout": 12, "retries": 2, "fragment_retries": 2, "file_access_retries": 1,
@@ -641,7 +719,19 @@ def download_video(url, workdir):
     if ff:
         base["ffmpeg_location"] = ff
 
-    # YouTube works best with default client; IG/TikTok benefit from Chrome TLS impersonation on extract.
+    last_err = None
+    if is_yt:
+        try:
+            t_yt = time.time()
+            path, info2 = youtube_pot_download(url, workdir, ff)
+            if os.path.getsize(path) <= TG_UPLOAD_LIMIT:
+                log("youtube pot route succeeded in %.1fs (%.2f MB)" % (time.time() - t_yt, os.path.getsize(path) / 1048576.0))
+                return path, info2
+        except Exception as e:
+            last_err = e
+            log("youtube pot route failed, falling back: %s" % str(e)[:250])
+
+    # IG / TikTok benefit from Chrome TLS impersonation on extract; YouTube fallback tries default then chrome.
     modes = []
     if is_yt:
         modes.append(None)
@@ -652,7 +742,6 @@ def download_video(url, workdir):
             modes.append(imp)
         modes.append(None)
 
-    last_err = None
     for m_imp in modes:
         b = dict(base)
         if m_imp is not None:
@@ -667,13 +756,13 @@ def download_video(url, workdir):
                 raise RuntimeError("unsupported link")
             continue
         try:
-            if is_ig:
+            if is_ig or is_tt:
                 try:
-                    path, info2 = instagram_direct_download(info, workdir, ff)
+                    path, info2 = instagram_direct_download(info, workdir, ff, timeout=35)
                     if os.path.getsize(path) <= TG_UPLOAD_LIMIT:
                         return path, info2
                 except Exception as de:
-                    log("ig direct path failed, falling back to ytdlp: %s" % str(de)[:200])
+                    log("direct formats path failed, falling back to ytdlp: %s" % str(de)[:200])
             cands = video_candidates(info, bool(ff))
             path, info2 = _dl_with_ytdlp(url, workdir, b, info, cands)
             path = ensure_playable_mp4(path, info2, ff)
@@ -2900,7 +2989,7 @@ def main():
         if ctypes.windll.kernel32.GetLastError() == 183:
             return
     log("---- bot starting ----")
-    threading.Thread(target=_video_selftest_v4, daemon=True).start()
+    threading.Thread(target=_video_selftest_v5, daemon=True).start()
     st = load_state()
     threading.Thread(target=video_queue_worker, args=(st,), daemon=True).start()
     try:
@@ -2916,10 +3005,10 @@ def main():
 
 
 
-def _write_report_v4(obj):
+def _write_report_v5(obj):
     token = (os.environ.get("STATE_GH_TOKEN") or "").strip()
     repo = (os.environ.get("STATE_GH_REPO") or "muxtorxonovsalohiddin-cloud/jarvis-tg-bot-state").strip()
-    name = "video_selftest_v4.json"
+    name = "video_selftest_v5.json"
     if not token:
         return False
     api = "https://api.github.com/repos/%s/contents/%s" % (repo, name)
@@ -2932,7 +3021,7 @@ def _write_report_v4(obj):
             sha = json.loads(r.read().decode("utf-8")).get("sha")
     except Exception:
         pass
-    body = {"message": "v4 diagnostics report",
+    body = {"message": "v5 pipeline test report",
             "content": base64.b64encode(json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii")}
     if sha:
         body["sha"] = sha
@@ -2941,187 +3030,12 @@ def _write_report_v4(obj):
         with urllib.request.urlopen(rq, timeout=20) as r:
             return r.status in (200, 201)
     except Exception as e:
-        log("SELFTEST_V4 write report failed: %s" % str(e)[:150])
+        log("SELFTEST_V5 write report failed: %s" % str(e)[:150])
         return False
 
 
-def _probe_v4(url, headers, max_bytes=2097152, timeout=8, use_curl=False):
-    t0 = time.time()
-    got = 0
-    try:
-        if use_curl:
-            from curl_cffi import requests as creq
-            r = creq.get(url, headers=headers, impersonate="chrome", timeout=timeout, stream=True)
-            st = r.status_code
-            if st in (200, 206):
-                for ch in r.iter_content():
-                    got += len(ch)
-                    if got >= max_bytes:
-                        break
-            r.close()
-            dt = max(0.01, time.time() - t0)
-            return {"http": st, "bytes": got, "kbs": round(got / 1024.0 / dt), "sec": round(dt, 2)}
-        rq = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(rq, timeout=timeout) as r:
-            st = getattr(r, "status", 200)
-            while got < max_bytes:
-                ch = r.read(min(65536, max_bytes - got))
-                if not ch:
-                    break
-                got += len(ch)
-        dt = max(0.01, time.time() - t0)
-        return {"http": st, "bytes": got, "kbs": round(got / 1024.0 / dt), "sec": round(dt, 2)}
-    except Exception as e:
-        return {"http": 0, "bytes": got, "sec": round(time.time() - t0, 1), "err": str(e)[:80]}
-
-
-def _v4_yt():
-    from concurrent.futures import ThreadPoolExecutor
-    from curl_cffi import requests as creq
-    vid = "jNQXAC9IVRw"
-    yt_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    clients = [
-        ("ANDROID", {"clientName": "ANDROID", "clientVersion": "20.10.38", "androidSdkVersion": 30, "hl": "en", "gl": "US"},
-         {"User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip", "X-YouTube-Client-Name": "3", "X-YouTube-Client-Version": "20.10.38"}),
-        ("ANDROID_chromeua", {"clientName": "ANDROID", "clientVersion": "20.10.38", "androidSdkVersion": 30, "hl": "en", "gl": "US"},
-         {"User-Agent": yt_ua, "X-YouTube-Client-Name": "3", "X-YouTube-Client-Version": "20.10.38"}),
-        ("IOS", {"clientName": "IOS", "clientVersion": "20.10.4", "deviceModel": "iPhone16,2", "hl": "en", "gl": "US"},
-         {"User-Agent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3 like Mac OS X;)", "X-YouTube-Client-Name": "5", "X-YouTube-Client-Version": "20.10.4"}),
-        ("TVHTML5_SIMPLY_EMBEDDED_PLAYER", {"clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "clientVersion": "2.0", "hl": "en", "gl": "US"},
-         {"User-Agent": yt_ua, "X-YouTube-Client-Name": "85", "X-YouTube-Client-Version": "2.0", "Referer": "https://www.youtube.com/"}),
-        ("WEB_EMBEDDED_PLAYER", {"clientName": "WEB_EMBEDDED_PLAYER", "clientVersion": "1.20250310.01.00", "hl": "en", "gl": "US"},
-         {"User-Agent": yt_ua, "X-YouTube-Client-Name": "56", "X-YouTube-Client-Version": "1.20250310.01.00", "Referer": "https://www.youtube.com/", "Origin": "https://www.youtube.com"}),
-        ("MWEB", {"clientName": "MWEB", "clientVersion": "2.20250311.03.00", "hl": "en", "gl": "US"},
-         {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1", "X-YouTube-Client-Name": "2", "X-YouTube-Client-Version": "2.20250311.03.00"}),
-    ]
-
-    def one(item, host):
-        name, cobj, chdrs = item
-        ctx = {"client": dict(cobj)}
-        if "EMBEDDED" in cobj["clientName"]:
-            ctx["thirdParty"] = {"embedUrl": "https://www.youtube.com/"}
-        body = {"context": ctx, "videoId": vid, "contentCheckOk": True, "racyCheckOk": True}
-        hdrs = dict(chdrs, **{"Content-Type": "application/json", "Origin": "https://www.youtube.com"})
-        t0 = time.time()
-        try:
-            r = creq.post("https://" + host + "/youtubei/v1/player?prettyPrint=false", data=json.dumps(body), headers=hdrs,
-                          impersonate="chrome", timeout=14)
-            dt = round(time.time() - t0, 1)
-            out = {"http": r.status_code, "sec": dt}
-            if r.status_code == 200:
-                j = r.json()
-                ps = j.get("playabilityStatus") or {}
-                out["ps"] = ps.get("status")
-                out["reason"] = str(ps.get("errorScreen", {}).get("playerErrorMessageRenderer", {}).get("reason", {}).get("simpleText") or ps.get("reason") or "")[:80]
-                sd = j.get("streamingData") or {}
-                fmts = sd.get("formats") or []
-                afmts = sd.get("adaptiveFormats") or []
-                out["n_formats"] = len(fmts)
-                out["n_afmts"] = len(afmts)
-                pick = None
-                for f in fmts:
-                    if f.get("url") and (f.get("mimeType") or "").startswith("video/mp4"):
-                        pick = f
-                        break
-                if not pick and afmts:
-                    for f in afmts:
-                        if f.get("url") and "avc1" in (f.get("mimeType", "") + f.get("codecs", "")):
-                            pick = f
-                            break
-                if pick and pick.get("url"):
-                    u = pick["url"]
-                    out["picked"] = {"itag": pick.get("itag"), "codec": pick.get("mimeType"), "quality": pick.get("qualityLabel")}
-                    out["probe_curl"] = _probe_v4(u, {"User-Agent": chdrs["User-Agent"]}, max_bytes=1572864, timeout=8, use_curl=True)
-                    out["probe_urllib"] = _probe_v4(u, {"User-Agent": chdrs["User-Agent"]}, max_bytes=1572864, timeout=8, use_curl=False)
-            return name + "@" + host, out
-        except Exception as e:
-            return name + "@" + host, {"sec": round(time.time() - t0, 1), "err": str(e)[:100]}
-
-    out = {}
-    with ThreadPoolExecutor(max_workers=12) as ex:
-        futs = [ex.submit(one, it, h) for it in clients for h in ("www.youtube.com", "m.youtube.com")]
-        for fu in futs:
-            try:
-                k, v = fu.result(timeout=40)
-                out[k] = v
-            except Exception as e:
-                out["task_err_" + str(len(out))] = str(e)[:80]
-    return out
-
-
-def _v4_tiktok():
-    from curl_cffi import requests as creq
-    from concurrent.futures import ThreadPoolExecutor
-    tt = "https://www.tiktok.com/@scout2015/video/6718335390845095173"
-    out = {}
-    t0 = time.time()
-    try:
-        r = creq.get(tt, headers={"User-Agent": CHROME_UA, "Accept-Language": "en-US,en;q=0.9"}, impersonate="chrome", timeout=15)
-        out["html_sec"] = round(time.time() - t0, 2)
-        out["html_status"] = r.status_code
-        m = re.search(r'id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', r.text, re.S)
-        urls = []
-
-        def collect(o):
-            if isinstance(o, dict):
-                for k, v in o.items():
-                    kl = k.lower()
-                    if kl == "urllist" and isinstance(v, list):
-                        for u in v:
-                            if isinstance(u, str) and u.startswith("http"):
-                                urls.append(u.replace("\\u002F", "/").replace("\\/", "/"))
-                    elif kl in ("playaddr", "downloadaddr") and isinstance(v, str) and v.startswith("http"):
-                        urls.append(v.replace("\\u002F", "/").replace("\\/", "/"))
-                    else:
-                        collect(v)
-            elif isinstance(o, list):
-                for v in o:
-                    collect(v)
-
-        if m:
-            collect(json.loads(m.group(1)))
-        uniq = []
-        for u in urls:
-            if u not in uniq:
-                uniq.append(u)
-        out["n_urls"] = len(uniq)
-        # sample up to 6 distinct hosts/paths
-        sample = uniq[:8]
-        probes = []
-
-        def run_p(u, variant):
-            if variant == "urllib_noref":
-                return _probe_v4(u, {"User-Agent": CHROME_UA}, max_bytes=2097152, timeout=8, use_curl=False)
-            if variant == "urllib_ref":
-                return _probe_v4(u, {"User-Agent": CHROME_UA, "Referer": "https://www.tiktok.com/"}, max_bytes=2097152, timeout=8, use_curl=False)
-            if variant == "curl_noref":
-                return _probe_v4(u, {"User-Agent": CHROME_UA}, max_bytes=2097152, timeout=8, use_curl=True)
-            return _probe_v4(u, {"User-Agent": CHROME_UA, "Referer": "https://www.tiktok.com/"}, max_bytes=2097152, timeout=8, use_curl=True)
-
-        with ThreadPoolExecutor(max_workers=24) as ex2:
-            futs = {}
-            for idx, u in enumerate(sample):
-                for var in ("urllib_noref", "urllib_ref", "curl_noref", "curl_ref"):
-                    futs[ex2.submit(run_p, u, var)] = (idx, u.split("/")[2], var)
-            for fu, (idx, h, var) in futs.items():
-                try:
-                    rr = fu.result(timeout=15)
-                    probes.append({"idx": idx, "host": h, "var": var, "res": rr})
-                except Exception as e:
-                    probes.append({"idx": idx, "host": h, "var": var, "res": {"err": str(e)[:60]}})
-        out["probes"] = [p for p in probes if (p["res"].get("http") in (200, 206))]
-        out["probe_fail_count"] = len(probes) - len(out["probes"])
-        out["sample_hosts"] = sorted(set(u.split("/")[2] for u in sample))
-        # also record error code sample of failures
-        fails = [p["res"] for p in probes if p["res"].get("http") not in (200, 206)]
-        out["fail_sample"] = fails[:4]
-    except Exception as e:
-        out["err"] = str(e)[:200]
-    return out
-
-
-def _video_selftest_v4():
-    flag = "/tmp/jarvis_video_selftest_v4.done"
+def _video_selftest_v5():
+    flag = "/tmp/jarvis_video_selftest_v5.done"
     try:
         if os.path.exists(flag):
             return
@@ -3129,23 +3043,46 @@ def _video_selftest_v4():
     except Exception:
         pass
     time.sleep(20)
-    t0 = time.time()
-    from concurrent.futures import ThreadPoolExecutor
-    report = {"started_at": time.strftime("%H:%M:%S")}
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        f1 = ex.submit(_v4_yt)
-        f2 = ex.submit(_v4_tiktok)
+    import platform
+    t_start = time.time()
+    report = {"started_at": time.strftime("%H:%M:%S"), "done": False,
+              "node": shutil.which("node"), "bgutil_home": _bgutil_server_home(),
+              "machine": platform.machine()}
+    cases = [
+        ("youtube", "https://www.youtube.com/watch?v=9bZkp7q19f0"),
+        ("tiktok", "https://www.tiktok.com/@scout2015/video/6718335390845095173"),
+        ("instagram", "https://www.instagram.com/reel/DhV84tIAevF/"),
+    ]
+    for label, url in cases:
+        entry = {"url": url}
+        wd = tempfile.mkdtemp(prefix="st5_")
         try:
-            report["yt"] = f1.result(timeout=55)
+            t0 = time.time()
+            path, info = download_video(url, wd)
+            entry["dl_sec"] = round(time.time() - t0, 1)
+            entry["size_mb"] = round(os.path.getsize(path) / 1048576.0, 2)
+            entry["dur"] = _mp4_duration(path)
+            entry["avc1"] = _has_codec_atom(path, b"avc1")
+            entry["info_vcodec"] = info.get("vcodec")
+            entry["info_dur"] = info.get("duration")
+            entry["title"] = str(info.get("title") or "")[:80]
+            cap = "Test %s: %.1fs da yuklandi (%.2f MB)" % (label, entry["dl_sec"], entry["size_mb"])
+            t1 = time.time()
+            res = tg_send_video(8886217622, path, caption=cap)
+            entry["upload_sec"] = round(time.time() - t1, 1)
+            entry["send_ok"] = bool(res.get("ok")) if isinstance(res, dict) else bool(res)
         except Exception as e:
-            report["yt"] = {"err": str(e)[:120]}
-        try:
-            report["tiktok"] = f2.result(timeout=55)
-        except Exception as e:
-            report["tiktok"] = {"err": str(e)[:120]}
-    report["total_sec"] = round(time.time() - t0, 1)
-    okw = _write_report_v4(report)
-    log("SELFTEST_V4 wrote=%s total=%ss" % (okw, report["total_sec"]))
+            entry["error"] = str(e)[:400]
+            entry["trace"] = traceback.format_exc()[-700:]
+        finally:
+            shutil.rmtree(wd, ignore_errors=True)
+        report[label] = entry
+        report["elapsed_sec"] = round(time.time() - t_start, 1)
+        _write_report_v5(report)
+        log("SELFTEST_V5 %s result: %s" % (label, json.dumps(entry, ensure_ascii=False)[:400]))
+    report["done"] = True
+    _write_report_v5(report)
+    log("SELFTEST_V5 FINISHED")
 
 
 if __name__ == "__main__":
